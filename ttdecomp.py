@@ -1,10 +1,10 @@
 import numpy as np
 
+
 def u_func(x):
     return 0.5 * x * (x - 1.0)
 
-def tt_svd_from_full(full, eps=0.0):
-
+def tt_svd_from_full(full, eps=0.0, order="C"):
     shape = list(full.shape)
     d = len(shape)
     r_prev = 1
@@ -13,94 +13,78 @@ def tt_svd_from_full(full, eps=0.0):
     norm_full = np.linalg.norm(full.ravel())
     delta = (eps * norm_full / np.sqrt(max(d - 1, 1))) if eps > 0 else 0.0
 
-    C = full.reshape(shape, order="C")
+    C = full.reshape(shape, order=order)
+
     for k in range(d - 1):
         n_k = shape[k]
-        right = int(np.prod(shape[k+1:], dtype=int))
-        C = C.reshape((r_prev * n_k, right), order="C")
-
-
+        right = int(np.prod(shape[k + 1:], dtype=int))
+        C = C.reshape((r_prev * n_k, right), order=order)
         U, s, Vt = np.linalg.svd(C, full_matrices=False)
 
-
         if delta > 0:
-            keep = np.sum(s >= delta)
-            if keep == 0:
-                keep = 1
+            s2 = s**2
+            total = float(s2.sum())
+            prefix = np.cumsum(s2)
+            thr = delta**2
+
+            keep = len(s)
+            for kk in range(1, len(s) + 1):
+                discarded = total - prefix[kk - 1]
+                if discarded <= thr:
+                    keep = kk
+                    break
+            keep = max(keep, 1)
         else:
             keep = len(s)
 
-        U = U[:, :keep]
-        s = s[:keep]
-        Vt = Vt[:keep, :]
+        U, s, Vt = U[:, :keep], s[:keep], Vt[:keep, :]
         r_k = keep
 
-
-        Gk = U.reshape((r_prev, n_k, r_k), order="C")
+        Gk = U.reshape((r_prev, n_k, r_k), order=order)
         cores.append(Gk)
-
 
         C = (s[:, None] * Vt)
         r_prev = r_k
 
-
     n_d = shape[-1]
-    Gd = C.reshape((r_prev, n_d, 1), order="C")
+    Gd = C.reshape((r_prev, n_d, 1), order=order)
     cores.append(Gd)
+
     return cores
+
+def tt_to_vector(cores, order="C"):
+    X = cores[0][0, :, :]
+    for G in cores[1:]:
+        X = np.tensordot(X, G, axes=([-1], [0]))
+    X = np.squeeze(X, axis=-1)
+
+    shape = [G.shape[1] for G in cores]
+    full = X.reshape(shape, order=order)
+    return full.reshape(-1, order=order)
+
+def errors_two(u_true, u_approx):
+    diff = u_approx - u_true
+    err_max = np.max(np.abs(diff))  # 1) максимум
+    err_F = np.linalg.norm(diff) / (np.linalg.norm(u_true) + 1e-300)
+    return err_max, err_F
 
 
 L = 10
 n = 2**L
-shape = [2]*L
+shape = [2] * L
 eps = 1e-8
+order = "C"
 
-x = np.linspace(0.0, 1.0, n)
+x = np.linspace(0.0, 1000.0, n)
 u = u_func(x)
-U_full = u.reshape(shape, order="C")
+U_full = u.reshape(shape, order=order)
 
-cores = tt_svd_from_full(U_full, eps=eps)
-ranks = [cores[0].shape[0]] + [G.shape[2] for G in cores]
-print("modes:", shape)
-print("TT-ranks:", ranks)
+cores = tt_svd_from_full(U_full, eps=eps, order=order)
+u_rec = tt_to_vector(cores, order=order)
 
-# проверка на несколько случайных точек:
-rng = np.random.default_rng(0)
-for _ in range(3):
-    bits = rng.integers(0, 2, size=L)  # точка на {0,1}^L
-    # TT-оценка
-    cur = np.array([[1.0]])
-    for k in range(L):
-        cur = cur @ cores[k][:, bits[k], :]
-    val_tt = float(cur.squeeze())
-    val_ref = U_full[tuple(bits)]
-    print("err =", abs(val_tt - val_ref))
+err_max, err_F = errors_two(u, u_rec)
 
-
-
-for k, G in enumerate(cores, 1):
-    print(f"G_{k}.shape = {G.shape}")
-
-
-
-for j, G in enumerate(cores, 1):
-    print(f"G{j}.shape = {G.shape}")
-
-
-k = 2
-Gk = cores[k]
-for ik in range(Gk.shape[1]):
-    M = Gk[:, ik, :]
-    print(f"G{k+1}({ik}).shape =", M.shape)
-
-
-a, b = 0, 0
-fiber_phys = Gk[a, :, b]
-print("fiber over physical mode:", fiber_phys)
-
-
-ik = 0
-M = Gk[:, ik, :]
-print(M)
-
-
+print("n =", n, "\nshape =", shape, "eps =", eps)
+print("TT-ranks:", [1] + [G.shape[2] for G in cores])
+print("err_max    =", err_max)
+print("err_F =", err_F)
