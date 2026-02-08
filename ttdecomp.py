@@ -65,8 +65,8 @@ def tt_to_vector(cores, order="C"):
 def errors_two(u_true, u_approx):
     diff = u_approx - u_true
     err_max = np.max(np.abs(diff))  # 1) максимум
-    err_F = np.linalg.norm(diff) / (np.linalg.norm(u_true) + 1e-300)
-    return err_max, err_F
+    err_E = np.linalg.norm(diff) / (np.linalg.norm(u_true) + 1e-300)
+    return err_max, err_E
 
 
 L = 10
@@ -82,9 +82,10 @@ U_full = u.reshape(shape, order=order)
 cores = tt_svd_from_full(U_full, eps=eps, order=order)
 u_rec = tt_to_vector(cores, order=order)
 
-err_max, err_F = errors_two(u, u_rec)
+err_max, err_E = errors_two(u, u_rec)
 
 print("n =", n, "\nshape =", shape, "eps =", eps)
 print("TT-ranks:", [1] + [G.shape[2] for G in cores])
 print("err_max    =", err_max)
-print("err_F =", err_F)
+print("err_E =", err_E)
+
