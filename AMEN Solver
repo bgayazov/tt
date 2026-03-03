@@ -1,0 +1,2017 @@
+"""
+AMEn -- Alternating Minimal Energy solver for TT linear systems.
+
+Full port of TT-Toolbox ``amen_solve2`` (Dolgov & Savostyanov) to pure Python/NumPy.
+
+References
+----------
+- Dolgov & Savostyanov, Part I:  arXiv:1301.6068 (SIAM J. Sci. Comput. 2014)
+- Dolgov & Savostyanov, Part II: arXiv:1304.1222
+- TT-Toolbox (MATLAB): https://github.com/oseledets/TT-Toolbox
+- ttpy (Python/Fortran):  https://github.com/oseledets/ttpy
+
+Classes
+-------
+TTvector -- TT-vector;  core k has shape (r_{k-1}, n_k, r_k).
+TTmatrix -- TT-operator; core k has shape (r_{k-1}, n_k, m_k, r_k).
+
+Constructors
+------------
+tt_svd(tensor, eps)       -- TT-SVD decomposition of a dense tensor.
+tt_ones(n_list)           -- all-ones vector.
+tt_zeros(n_list)          -- zero vector.
+tt_rand(n_list, r, seed)  -- random TT-vector with uniform rank r.
+tt_eye(n_list)            -- identity TTmatrix for arbitrary mode sizes.
+tt_diag(x)                -- diagonal TTmatrix from a TTvector.
+dense_to_ttmatrix(mat, n_list, m_list, eps) -- dense matrix to TTmatrix.
+tt_cross(func, n_list, tol, nswp, rmax)   -- TT-cross black-box approximation.
+
+Operators
+---------
+qtt_laplace(dim, h)       -- 1-D Laplacian in QTT format.
+qtt_identity(dim)         -- Identity in QTT format.
+tt_kron_mat(A, B)         -- Kronecker product of TT-matrices.
+tt_kron_vec(a, b)         -- Kronecker product of TT-vectors.
+
+TTvector methods:  +, -, *, /, dot, norm, round, full, copy, __getitem__
+TTmatrix methods:  +, -, *, matvec (@), matmat (@), round, full, copy, T, norm, __getitem__
+
+Solver
+------
+amen_solve(A, f, ...)     -- AMEn solver for A x = f.
+  local_prec: '' | 'rjacobi' | 'ljacobi' | 'cjacobi'
+
+Problem Library
+---------------
+problem_poisson_1d(dim)              -- -u'' = 1 on [0,1].
+problem_helmholtz_1d(dim, kappa)     -- -u'' + κ²u = 1.
+problem_poisson_2d(dim_per_axis)     -- 2D Laplacian on [0,1]².
+problem_convdiff_1d(dim, peclet)     -- -u'' + Pe·u' = 1 (non-symmetric).
+run_test(problem, tol, ...)          -- solve & report errors.
+run_all_tests()                      -- fulсдфl test suite.
+
+Example
+-------
+>>> p = problem_poisson_1d(dim=10)  # doctest: +SKIP
+>>> result = run_test(p, tol=1e-8)  # doctest: +SKIP
+>>> print(result["rel_res"])  # doctest: +SKIP
+"""
+
+from __future__ import annotations
+
+import math
+import traceback
+from typing import List, Optional, Sequence
+
+import numpy as np
+from scipy.sparse.linalg import (LinearOperator, gmres)
+
+
+# ===================================================================
+# TTvector
+# ===================================================================
+
+class TTvector:
+    """Tensor-Train vector.
+
+    Attributes
+    ----------
+    cores : list[np.ndarray]
+
+        Core k has shape (r_{k-1}, n_k, r_k).  r_0 = r_d = 1.
+    """
+
+    def __init__(self, cores: Sequence[np.ndarray]):
+        self.cores: List[np.ndarray] = [np.asarray(g, dtype=float) for g in cores]
+
+    # ---- properties ----
+
+    @property
+    def d(self) -> int:
+        return len(self.cores)
+
+    @property
+    def n(self) -> List[int]:
+        return [g.shape[1] for g in self.cores]
+
+    @property
+    def r(self) -> List[int]:
+        ranks = [g.shape[0] for g in self.cores]
+        ranks.append(self.cores[-1].shape[2])
+        return ranks
+
+    # ---- arithmetic ----
+
+    def __add__(self, other: TTvector) -> TTvector:
+        return _tt_add(self, other)
+
+    def __sub__(self, other: TTvector) -> TTvector:
+        return _tt_add(self, _tt_scale(other, -1.0))
+
+    def __neg__(self) -> TTvector:
+        return _tt_scale(self, -1.0)
+
+    def __mul__(self, alpha: float) -> TTvector:
+        return _tt_scale(self, float(alpha))
+
+    def __rmul__(self, alpha: float) -> TTvector:
+        return _tt_scale(self, float(alpha))
+
+    def __truediv__(self, alpha: float) -> TTvector:
+        return _tt_scale(self, 1.0 / float(alpha))
+
+    # ---- linear algebra ----
+
+    def dot(self, other: TTvector) -> float:
+        acc = np.ones((1, 1))
+        for a, b in zip(self.cores, other.cores):
+            acc = np.einsum("ab,aic,bid->cd", acc, a, b)
+        return float(acc[0, 0])
+
+    def norm(self) -> float:
+        return math.sqrt(max(self.dot(self), 0.0))
+
+    def round(self, eps: float = 1e-12, rmax: int = 10**9) -> TTvector:
+        """Return a new TTvector with truncated ranks."""
+        return _tt_round(self, eps, rmax)
+
+    # ---- orthogonalization (in-place) ----
+
+    def left_orth_at(self, k: int) -> None:
+        """QR at core k, push R into core k+1.  core[k] becomes left-orthogonal."""
+        r0, n, r1 = self.cores[k].shape
+        Q, R = np.linalg.qr(self.cores[k].reshape(r0 * n, r1), mode="reduced")
+        rnew = Q.shape[1]
+        self.cores[k] = Q.reshape(r0, n, rnew)
+        r0n, nn, r1n = self.cores[k + 1].shape
+        self.cores[k + 1] = (R @ self.cores[k + 1].reshape(r0n, nn * r1n)).reshape(
+            rnew, nn, r1n
+        )
+
+    def right_orth_at(self, k: int) -> None:
+        """QR at core k (from right), push R into core k-1."""
+        r0, n, r1 = self.cores[k].shape
+        Q, R = np.linalg.qr(self.cores[k].reshape(r0, n * r1).T, mode="reduced")
+        rnew = Q.shape[1]
+        self.cores[k] = Q.T.reshape(rnew, n, r1)
+        p0, pn, p1 = self.cores[k - 1].shape
+        self.cores[k - 1] = (
+            self.cores[k - 1].reshape(p0 * pn, p1) @ R.T
+        ).reshape(p0, pn, rnew)
+
+    def orthogonalize(self, direction: str = "lr") -> None:
+        """Full orthogonalization: 'lr' (left-orth) or 'rl' (right-orth)."""
+        if direction == "lr":
+            for k in range(self.d - 1):
+                self.left_orth_at(k)
+        else:
+            for k in range(self.d - 1, 0, -1):
+                self.right_orth_at(k)
+
+    # ---- conversions ----
+
+    def full(self) -> np.ndarray:
+        x = self.cores[0][0, :, :]
+        for g in self.cores[1:]:
+            x = np.tensordot(x, g, axes=([-1], [0]))
+        return x[..., 0].reshape(self.n)
+
+    def __getitem__(self, idx: int):
+        """Access x[i] by flat index (C-order multi-index contraction)."""
+        mi = _flat_to_multi(idx, self.n)
+        vec = self.cores[0][:, mi[0], :]  # (1, r1)
+        for k in range(1, self.d):
+            vec = vec @ self.cores[k][:, mi[k], :]
+        return float(vec.item())
+
+    def copy(self) -> TTvector:
+        return TTvector([g.copy() for g in self.cores])
+
+    def __repr__(self) -> str:
+        return f"TTvector | d={self.d}, n={self.n}, r={self.r}"
+
+
+# ===================================================================
+# TTmatrix
+# ===================================================================
+
+class TTmatrix:
+    """TT-operator.  Core k has shape (r_{k-1}, n_k, m_k, r_k)."""
+
+    def __init__(self, cores: Sequence[np.ndarray]):
+        self.cores: List[np.ndarray] = [np.asarray(g, dtype=float) for g in cores]
+
+    @property
+    def d(self) -> int:
+        return len(self.cores)
+
+    @property
+    def n(self) -> List[int]:
+        return [g.shape[1] for g in self.cores]
+
+    @property
+    def m(self) -> List[int]:
+        return [g.shape[2] for g in self.cores]
+
+    @property
+    def r(self) -> List[int]:
+        ranks = [g.shape[0] for g in self.cores]
+        ranks.append(self.cores[-1].shape[3])
+        return ranks
+
+    def matvec(self, x: TTvector) -> TTvector:
+        result = []
+        for ak, xk in zip(self.cores, x.cores):
+            ra0, n, m, ra1 = ak.shape
+            rx0, m2, rx1 = xk.shape
+            assert m2 == m, f"mode size mismatch: A.m={m}, x.n={m2}"
+            t = np.tensordot(ak, xk, axes=([2], [1]))   # (ra0,n,ra1,rx0,rx1)
+            t = np.transpose(t, (0, 3, 1, 2, 4))        # (ra0,rx0,n,ra1,rx1)
+            result.append(t.reshape(ra0 * rx0, n, ra1 * rx1))
+        return TTvector(result)
+
+    def matmat(self, other: TTmatrix) -> TTmatrix:
+        """TT-matrix times TT-matrix:  C = self @ other.
+
+        Core contraction: C_k[a*b, i, j, c*d] = sum_s A_k[a,i,s,c] * B_k[b,s,j,d]
+        Result ranks = rA * rB (call .round(eps) to compress).
+        """
+        assert self.d == other.d, (
+            f"dimension mismatch: self.d={self.d}, other.d={other.d}")
+        for k in range(self.d):
+            assert self.m[k] == other.n[k], (
+                f"inner mode mismatch at core {k}: "
+                f"self.m={self.m[k]}, other.n={other.n[k]}")
+        result = []
+        for ak, bk in zip(self.cores, other.cores):
+            ra0, nA, mA, ra1 = ak.shape
+            rb0, _nB, mB, rb1 = bk.shape
+            # contract over mA == nB  ->  (ra0, nA, ra1, rb0, mB, rb1)
+            t = np.tensordot(ak, bk, axes=([2], [1]))
+            # reorder to (ra0, rb0, nA, mB, ra1, rb1)
+            t = t.transpose(0, 3, 1, 4, 2, 5)
+            result.append(t.reshape(ra0 * rb0, nA, mB, ra1 * rb1))
+        return TTmatrix(result)
+
+    def __matmul__(self, other):
+        """Dispatch: A @ x (TTvector) -> matvec, A @ B (TTmatrix) -> matmat."""
+        if isinstance(other, TTvector):
+            return self.matvec(other)
+        if isinstance(other, TTmatrix):
+            return self.matmat(other)
+        return NotImplemented
+
+    # ---- arithmetic ----
+
+    def __add__(self, other: TTmatrix) -> TTmatrix:
+        return _ttm_add(self, other)
+
+    def __sub__(self, other: TTmatrix) -> TTmatrix:
+        return _ttm_add(self, _ttm_scale(other, -1.0))
+
+    def __neg__(self) -> TTmatrix:
+        return _ttm_scale(self, -1.0)
+
+    def __mul__(self, alpha: float) -> TTmatrix:
+        return _ttm_scale(self, float(alpha))
+
+    def __rmul__(self, alpha: float) -> TTmatrix:
+        return _ttm_scale(self, float(alpha))
+
+    def round(self, eps: float = 1e-12, rmax: int = 10**9) -> TTmatrix:
+        """Return a new TTmatrix with truncated ranks."""
+        return _ttm_round(self, eps, rmax)
+
+    @property
+    def T(self) -> TTmatrix:
+        """Transpose: swap n_k and m_k in every core."""
+        return TTmatrix([g.transpose(0, 2, 1, 3).copy() for g in self.cores])
+
+    def norm(self) -> float:
+        """Frobenius norm ||A||_F via matvec with vectorized self."""
+        # Flatten each (r,n,m,r) core to (r, n*m, r) and treat as TTvector
+        vec_cores = [g.reshape(g.shape[0], g.shape[1] * g.shape[2], g.shape[3])
+                     for g in self.cores]
+        v = TTvector(vec_cores)
+        return v.norm()
+
+    def full(self) -> np.ndarray:
+        """Convert to dense (N, M) matrix. Only for small systems."""
+        # Contract cores as 2-D tensors with interleaved row/col indices
+        # Core k: (r_{k-1}, n_k, m_k, r_k)
+        # Result: (n_0, m_0, n_1, m_1, ..., n_{d-1}, m_{d-1})
+        x = self.cores[0][0]  # (n_0, m_0, r_1)
+        for g in self.cores[1:]:
+            # x: (..., r_k), g: (r_k, n_k, m_k, r_{k+1})
+            x = np.tensordot(x, g, axes=([-1], [0]))
+        # x shape: (n_0, m_0, n_1, m_1, ..., n_{d-1}, m_{d-1})  (last r=1 squeezed)
+        x = x[..., 0]  # remove trailing rank-1 dim
+        d = self.d
+        N = int(np.prod(self.n))
+        M = int(np.prod(self.m))
+        # Reorder: (n_0, m_0, n_1, m_1, ...) -> (n_0, n_1, ..., m_0, m_1, ...)
+        row_axes = list(range(0, 2 * d, 2))
+        col_axes = list(range(1, 2 * d, 2))
+        x = x.transpose(row_axes + col_axes)
+        return x.reshape(N, M)
+
+    def __getitem__(self, idx):
+        """Access A[i, j] for multi-index tuples i, j."""
+        if not isinstance(idx, tuple) or len(idx) != 2:
+            raise IndexError("TTmatrix index must be (row_idx, col_idx)")
+        row_idx, col_idx = idx
+        n_list, m_list = self.n, self.m
+        d = self.d
+        # Convert flat indices to multi-indices
+        ri = _flat_to_multi(row_idx, n_list)
+        ci = _flat_to_multi(col_idx, m_list)
+        # Contract: product of core slices
+        vec = self.cores[0][:, ri[0], ci[0], :]  # (1, r1)
+        for k in range(1, d):
+            vec = vec @ self.cores[k][:, ri[k], ci[k], :]
+        return float(vec.item())
+
+    def copy(self) -> TTmatrix:
+        return TTmatrix([g.copy() for g in self.cores])
+
+    def __repr__(self) -> str:
+        return f"TTmatrix | d={self.d}, n={self.n}, m={self.m}, r={self.r}"
+
+
+# ===================================================================
+# Helpers
+# ===================================================================
+
+def _flat_to_multi(idx: int, sizes: Sequence[int]) -> List[int]:
+    """Convert flat index to multi-index given mode sizes (row-major / C order).
+
+    Example: _flat_to_multi(5, [2, 3]) -> [1, 2]  since 1*3 + 2 = 5.
+    """
+    d = len(sizes)
+    mi = [0] * d
+    for k in range(d - 1, -1, -1):
+        mi[k] = idx % sizes[k]
+        idx //= sizes[k]
+    return mi
+
+
+def _maxvol(A: np.ndarray, tol: float = 1.05, max_iters: int = 100):
+    """Maxvol algorithm: find *r* rows of a tall (m, r) matrix that give
+    an approximately maximum-volume r x r submatrix.
+
+    Greedy-projection initialization + Sherman-Morrison rank-1 updates.
+
+    Parameters
+    ----------
+    A : (m, r) array, m >= r.
+    tol : float
+        Stop when max|C[i,j]| <= tol.  Default 1.05.
+    max_iters : int
+        Maximum number of row swaps.
+
+    Returns
+    -------
+    piv : (r,) int array -- selected row indices (sorted).
+    C   : (m, r) array   -- interpolation matrix  A ≈ C @ A[piv].
+    """
+    m, r = A.shape
+    if m <= r:
+        return np.arange(m, dtype=int), np.eye(m)
+
+    # --- Greedy initialization (pivoted row selection) ---
+    # Greedily select rows by largest projected norm (like pivoted QR on A).
+    piv = np.empty(r, dtype=int)
+    rem = A.copy()
+    for j in range(r):
+        norms = np.sum(rem * rem, axis=1)
+        best = int(np.argmax(norms))
+        piv[j] = best
+        v = rem[best].copy()
+        vnorm = np.sqrt(norms[best])
+        if vnorm > 1e-15:
+            v /= vnorm
+            rem -= np.outer(rem @ v, v)
+
+    # --- Compute C = A @ inv(A[piv]) ---
+    A_sub = A[piv, :]
+    try:
+        C = np.linalg.solve(A_sub.T, A.T).T
+    except np.linalg.LinAlgError:
+        C = A @ np.linalg.pinv(A_sub)
+
+    # --- Iterative improvement (rank-1 Sherman-Morrison updates) ---
+    for _ in range(max_iters):
+        abs_C = np.abs(C)
+        i, j = divmod(int(np.argmax(abs_C)), r)
+        if abs_C[i, j] <= tol:
+            break
+        # C_new = C - C[:,j] ⊗ (C[i,:]/C[i,j] - e_j)
+        tmp_row = C[i, :].copy()
+        tmp_row /= C[i, j]
+        tmp_row[j] -= 1.0
+        C -= C[:, j : j + 1] * tmp_row[np.newaxis, :]
+        piv[j] = i
+
+    # Recompute C from scratch to remove accumulated rounding drift
+    piv.sort()
+    A_sub = A[piv, :]
+    try:
+        C = np.linalg.solve(A_sub.T, A.T).T
+    except np.linalg.LinAlgError:
+        C = A @ np.linalg.pinv(A_sub)
+    return piv, C
+
+
+# ===================================================================
+# TT arithmetic (internal)
+# ===================================================================
+
+def _tt_scale(x: TTvector, alpha: float) -> TTvector:
+    cores = [g.copy() for g in x.cores]
+    cores[0] = cores[0] * alpha
+    return TTvector(cores)
+
+
+def _tt_add(a: TTvector, b: TTvector) -> TTvector:
+    d = a.d
+    if d == 1:
+        return TTvector([a.cores[0] + b.cores[0]])
+    out = []
+    out.append(np.concatenate([a.cores[0], b.cores[0]], axis=2))
+    for k in range(1, d - 1):
+        ak, bk = a.cores[k], b.cores[k]
+        ra0, n, ra1 = ak.shape
+        rb0, _, rb1 = bk.shape
+        g = np.zeros((ra0 + rb0, n, ra1 + rb1))
+        g[:ra0, :, :ra1] = ak
+        g[ra0:, :, ra1:] = bk
+        out.append(g)
+    out.append(np.concatenate([a.cores[-1], b.cores[-1]], axis=0))
+    return TTvector(out)
+
+
+def _ttm_scale(A: TTmatrix, alpha: float) -> TTmatrix:
+    cores = [g.copy() for g in A.cores]
+    cores[0] = cores[0] * alpha
+    return TTmatrix(cores)
+
+
+def _ttm_add(A: TTmatrix, B: TTmatrix) -> TTmatrix:
+    d = A.d
+    if d == 1:
+        return TTmatrix([A.cores[0] + B.cores[0]])
+    out = [np.concatenate([A.cores[0], B.cores[0]], axis=3)]
+    for k in range(1, d - 1):
+        ak, bk = A.cores[k], B.cores[k]
+        ra0, n, m, ra1 = ak.shape
+        rb0, _, _, rb1 = bk.shape
+        g = np.zeros((ra0 + rb0, n, m, ra1 + rb1))
+        g[:ra0, :, :, :ra1] = ak
+        g[ra0:, :, :, ra1:] = bk
+        out.append(g)
+    out.append(np.concatenate([A.cores[-1], B.cores[-1]], axis=0))
+    return TTmatrix(out)
+
+
+def _tt_round(x: TTvector, eps: float = 1e-12, rmax: int = 10**9) -> TTvector:
+    """TT-rounding: QR left-to-right, SVD truncation right-to-left."""
+    d = x.d
+    if d == 1:
+        return x.copy()
+
+    cores = [g.copy() for g in x.cores]
+    nx = x.norm()
+    if nx == 0.0:
+        return TTvector(cores)
+
+    delta = eps * nx / math.sqrt(max(d - 1, 1))
+
+    # left-to-right QR
+    for k in range(d - 1):
+        r0, n, r1 = cores[k].shape
+        q, r_mat = np.linalg.qr(cores[k].reshape(r0 * n, r1), mode="reduced")
+        new_r = q.shape[1]
+        cores[k] = q.reshape(r0, n, new_r)
+        r0n, nn, r2 = cores[k + 1].shape
+        cores[k + 1] = (r_mat @ cores[k + 1].reshape(r0n, nn * r2)).reshape(
+            new_r, nn, r2
+        )
+
+    # right-to-left SVD truncation
+    for k in range(d - 1, 0, -1):
+        r0, n, r1 = cores[k].shape
+        u, s, vt = np.linalg.svd(cores[k].reshape(r0, n * r1), full_matrices=False)
+
+        s2 = s * s
+        total = float(s2.sum())
+        prefix = np.cumsum(s2)
+        thr = delta * delta
+        keep = len(s)
+        for kk in range(1, len(s) + 1):
+            if total - prefix[kk - 1] <= thr:
+                keep = kk
+                break
+        keep = max(1, min(keep, rmax))
+
+        cores[k] = vt[:keep].reshape(keep, n, r1)
+        p0, pn, p1 = cores[k - 1].shape
+        cores[k - 1] = (
+            cores[k - 1].reshape(p0 * pn, p1) @ (u[:, :keep] * s[:keep])
+        ).reshape(p0, pn, keep)
+
+    return TTvector(cores)
+
+
+def _ttm_round(A: TTmatrix, eps: float = 1e-12, rmax: int = 10**9) -> TTmatrix:
+    """TT-rounding for operators: QR left-to-right, SVD truncation right-to-left.
+
+    Each 4-D core (r_{k-1}, n_k, m_k, r_k) is flattened to 2-D by merging
+    mode indices with the appropriate rank index for QR / SVD steps.
+    """
+    d = A.d
+    if d == 1:
+        return A.copy()
+
+    cores = [g.copy() for g in A.cores]
+
+    # QR left-to-right (norm concentrates in last core)
+    for k in range(d - 1):
+        r0, n, m, r1 = cores[k].shape
+        mat = cores[k].reshape(r0 * n * m, r1)
+        q, r_mat = np.linalg.qr(mat, mode="reduced")
+        new_r = q.shape[1]
+        cores[k] = q.reshape(r0, n, m, new_r)
+        r0n, nn, mn, r2 = cores[k + 1].shape
+        cores[k + 1] = (
+            r_mat @ cores[k + 1].reshape(r0n, nn * mn * r2)
+        ).reshape(new_r, nn, mn, r2)
+
+    # Frobenius norm from the last core (left-orth => norm is in last core)
+    nf = np.linalg.norm(cores[-1].ravel())
+    if nf == 0.0:
+        return TTmatrix(cores)
+    delta = eps * nf / math.sqrt(max(d - 1, 1))
+
+    # SVD right-to-left truncation
+    for k in range(d - 1, 0, -1):
+        r0, n, m, r1 = cores[k].shape
+        mat = cores[k].reshape(r0, n * m * r1)
+        u, s, vt = np.linalg.svd(mat, full_matrices=False)
+
+        s2 = s * s
+        total = float(s2.sum())
+        prefix = np.cumsum(s2)
+        thr = delta * delta
+        keep = len(s)
+        for kk in range(1, len(s) + 1):
+            if total - prefix[kk - 1] <= thr:
+                keep = kk
+                break
+        keep = max(1, min(keep, rmax))
+
+        cores[k] = vt[:keep].reshape(keep, n, m, r1)
+        p0, pn, pm, p1 = cores[k - 1].shape
+        cores[k - 1] = (
+            cores[k - 1].reshape(p0 * pn * pm, p1) @ (u[:, :keep] * s[:keep])
+        ).reshape(p0, pn, pm, keep)
+
+    return TTmatrix(cores)
+
+
+# ===================================================================
+# Constructors
+# ===================================================================
+
+def tt_svd(full_tensor: np.ndarray, eps: float = 1e-12) -> TTvector:
+    shape = list(full_tensor.shape)
+    d = len(shape)
+    cores = []
+    r_prev = 1
+    nf = np.linalg.norm(full_tensor.ravel())
+    delta = (eps * nf / math.sqrt(max(d - 1, 1))) if (eps > 0 and nf > 0) else 0.0
+    cur = full_tensor.copy().reshape(shape)
+    for k in range(d - 1):
+        nk = shape[k]
+        right = int(np.prod(shape[k + 1 :], dtype=int))
+        u, s, vt = np.linalg.svd(cur.reshape(r_prev * nk, right), full_matrices=False)
+        if delta > 0:
+            s2 = s * s
+            total = float(s2.sum())
+            prefix = np.cumsum(s2)
+            thr = delta * delta
+            keep = len(s)
+            for kk in range(1, len(s) + 1):
+                if total - prefix[kk - 1] <= thr:
+                    keep = kk
+                    break
+            keep = max(keep, 1)
+        else:
+            keep = len(s)
+        cores.append(u[:, :keep].reshape(r_prev, nk, keep))
+        cur = s[:keep, None] * vt[:keep, :]
+        r_prev = keep
+    cores.append(cur.reshape(r_prev, shape[-1], 1))
+    return TTvector(cores)
+
+
+def tt_ones(n_list: Sequence[int]) -> TTvector:
+    return TTvector([np.ones((1, n, 1)) for n in n_list])
+
+
+def tt_zeros(n_list: Sequence[int]) -> TTvector:
+    return TTvector([np.zeros((1, n, 1)) for n in n_list])
+
+
+def tt_rand(
+    n_list: Sequence[int], r: int, seed: Optional[int] = None,
+) -> TTvector:
+    rng = np.random.default_rng(seed)
+    d = len(n_list)
+    cores = []
+    for k, n in enumerate(n_list):
+        r0 = 1 if k == 0 else r
+        r1 = 1 if k == d - 1 else r
+        cores.append(rng.standard_normal((r0, n, r1)))
+    return TTvector(cores)
+
+
+# ===================================================================
+# QTT Laplacian
+# ===================================================================
+
+def qtt_laplace(dim: int, h: float) -> TTmatrix:
+    """1-D finite-difference Laplacian in QTT format."""
+    I = np.eye(2)
+    J = np.array([[0.0, 1.0], [0.0, 0.0]])
+    Jt = J.T
+
+    if dim == 1:
+        lap = (2 * I - J - Jt) / (h * h)
+        return TTmatrix([lap.reshape(1, 2, 2, 1)])
+
+    first = (np.stack([I, Jt, J], axis=-1) / (h * h))[np.newaxis]
+    mid = np.zeros((3, 2, 2, 3))
+    mid[0, :, :, 0] = I
+    mid[0, :, :, 1] = Jt
+    mid[0, :, :, 2] = J
+    mid[1, :, :, 1] = J
+    mid[2, :, :, 2] = Jt
+    last = np.zeros((3, 2, 2, 1))
+    last[0, :, :, 0] = 2 * I - J - Jt
+    last[1, :, :, 0] = -J
+    last[2, :, :, 0] = -Jt
+    cores = [first] + [mid.copy() for _ in range(dim - 2)] + [last]
+    return TTmatrix(cores)
+
+
+def qtt_identity(dim: int) -> TTmatrix:
+    """Identity matrix in QTT format (mode sizes 2×2)."""
+    I2 = np.eye(2).reshape(1, 2, 2, 1)
+    return TTmatrix([I2.copy() for _ in range(dim)])
+
+
+def tt_eye(n_list: Sequence[int]) -> TTmatrix:
+    """Identity TTmatrix for arbitrary mode sizes n_list.
+
+    Creates I with cores of shape (1, n_k, n_k, 1).
+    Unlike qtt_identity which is fixed to mode size 2.
+    """
+    return TTmatrix([np.eye(n).reshape(1, n, n, 1) for n in n_list])
+
+
+def tt_diag(x: TTvector) -> TTmatrix:
+    """Diagonal TTmatrix from a TTvector.
+
+    Given x with cores (r_{k-1}, n_k, r_k), returns a TTmatrix
+    with cores (r_{k-1}, n_k, n_k, r_k) that acts as diag(x).
+    """
+    mat_cores = []
+    for g in x.cores:
+        r0, n, r1 = g.shape
+        mc = np.zeros((r0, n, n, r1))
+        for i in range(n):
+            mc[:, i, i, :] = g[:, i, :]
+        mat_cores.append(mc)
+    return TTmatrix(mat_cores)
+
+
+def tt_kron_mat(A: TTmatrix, B: TTmatrix) -> TTmatrix:
+    """Kronecker product of TT-matrices: C = A ⊗ B.
+
+    If A has d1 cores and B has d2 cores, C has (d1+d2) cores.
+    Acts on vectors of dimension (n_A1,...,n_A_{d1}, n_B1,...,n_B_{d2}).
+    """
+    return TTmatrix([g.copy() for g in A.cores] + [g.copy() for g in B.cores])
+
+
+def tt_kron_vec(a: TTvector, b: TTvector) -> TTvector:
+    """Kronecker product of TT-vectors."""
+    return TTvector([g.copy() for g in a.cores] + [g.copy() for g in b.cores])
+
+
+def dense_to_ttmatrix(
+    mat: np.ndarray, n_list: Sequence[int], m_list: Sequence[int],
+    eps: float = 1e-12,
+) -> TTmatrix:
+    """Convert dense matrix to TTmatrix via TT-SVD.
+
+    Warning: stores the full N×M matrix in memory. For large problems
+    (e.g. N > 2^16) prefer analytic QTT construction.
+
+    Parameters
+    ----------
+    mat : (N, M) array where N = prod(n_list), M = prod(m_list).
+    n_list, m_list : row/column mode sizes per TT-core.
+    eps : truncation tolerance.
+    """
+    d = len(n_list)
+    # Reshape into interleaved tensor: (n1, m1, n2, m2, ..., nd, md)
+    perm = []
+    for k in range(d):
+        perm.append(k)
+        perm.append(d + k)
+    tensor = mat.reshape(list(n_list) + list(m_list)).transpose(perm)
+
+    shape = tensor.shape
+    cores_flat = []
+    r_prev = 1
+    nf = np.linalg.norm(tensor.ravel())
+    delta = (eps * nf / math.sqrt(max(2 * d - 1, 1))) if (eps > 0 and nf > 0) else 0.0
+    cur = tensor.copy()
+
+    for k in range(2 * d - 1):
+        nk = shape[k]
+        right = int(np.prod(shape[k + 1:], dtype=int))
+        u, s, vt = np.linalg.svd(cur.reshape(r_prev * nk, right), full_matrices=False)
+        if delta > 0:
+            s2 = s * s
+            total = float(s2.sum())
+            prefix = np.cumsum(s2)
+            thr = delta * delta
+            keep = len(s)
+            for kk in range(1, len(s) + 1):
+                if total - prefix[kk - 1] <= thr:
+                    keep = kk
+                    break
+            keep = max(keep, 1)
+        else:
+            keep = len(s)
+        cores_flat.append(u[:, :keep].reshape(r_prev, nk, keep))
+        cur = s[:keep, None] * vt[:keep, :]
+        r_prev = keep
+    cores_flat.append(cur.reshape(r_prev, shape[-1], 1))
+
+    # Merge pairs: (r, n_k, r_mid) + (r_mid, m_k, r_next) -> (r, n_k, m_k, r_next)
+    mat_cores = []
+    for k in range(d):
+        cn = cores_flat[2 * k]
+        cm = cores_flat[2 * k + 1]
+        mat_cores.append(np.einsum("air, rjb -> aijb", cn, cm))
+    return TTmatrix(mat_cores)
+
+
+# -------------------------------------------------------------------
+# TT-cross approximation
+# -------------------------------------------------------------------
+
+def tt_cross(
+    func,
+    n_list: Sequence[int],
+    *,
+    tol: float = 1e-6,
+    nswp: int = 20,
+    rmax: int = 200,
+    kickrank: int = 2,
+    verb: int = 1,
+) -> TTvector:
+    """TT-cross approximation of a black-box tensor.
+
+    Builds a TT-decomposition by evaluating *func* at adaptively chosen
+    multi-indices (DMRG-style alternating cross interpolation with maxvol
+    pivoting and rank enrichment).
+
+    Parameters
+    ----------
+    func : callable
+        ``func(idx)`` where *idx* is an ``(N, d)`` int array of
+        multi-indices.  Must return an ``(N,)`` float array of values.
+    n_list : sequence of int
+        Mode sizes ``[n_0, n_1, ..., n_{d-1}]``.
+    tol : float
+        Relative stopping tolerance.
+    nswp : int
+        Maximum number of full (L->R + R->L) sweeps.
+    rmax : int
+        Hard upper bound on TT-ranks.
+    kickrank : int
+        Number of random enrichment indices per bond per sweep.
+    verb : int
+        0 = silent, 1 = per-sweep summary.
+
+    Returns
+    -------
+    TTvector
+
+    References
+    ----------
+    Oseledets & Tyrtyshnikov, "TT-cross approximation …" (2010).
+    Savostyanov & Oseledets, "Fast adaptive interpolation …" (2011).
+    """
+    n_list = list(n_list)
+    d = len(n_list)
+    if d < 2:
+        raise ValueError("tt_cross requires d >= 2")
+    rng = np.random.default_rng(0)
+
+    # ------ helper: build evaluation index array (vectorised) ----------
+    def _build_idx(k, rl, rr, J_L, J_R):
+        """Return (rl*n_k*rr, d) int array of full multi-indices."""
+        nk = n_list[k]
+        total = rl * nk * rr
+        idx = np.zeros((total, d), dtype=int)
+        a_idx = np.repeat(np.arange(rl), nk * rr)
+        i_idx = np.tile(np.repeat(np.arange(nk), rr), rl)
+        b_idx = np.tile(np.arange(rr), rl * nk)
+        if k > 0:
+            idx[:, :k] = J_L[a_idx]
+        idx[:, k] = i_idx
+        if k < d - 1:
+            idx[:, k + 1:] = J_R[b_idx]
+        return idx
+
+    # ------ helper: decode pivot rows into multi-index sets ------------
+    def _piv_to_left(piv, k, nk, J_L):
+        """Build new J_left[k+1] from maxvol pivots (left sweep)."""
+        n_piv = len(piv)
+        new = np.zeros((n_piv, k + 1), dtype=int)
+        for p_i, p_val in enumerate(piv):
+            a = p_val // nk
+            i = p_val % nk
+            if k > 0:
+                new[p_i, :k] = J_L[a]
+            new[p_i, k] = i
+        return new
+
+    def _piv_to_right(piv, k, nk, rr, J_R):
+        """Build new J_right[k-1] from maxvol pivots (right sweep)."""
+        n_piv = len(piv)
+        ncols = d - k
+        new = np.zeros((n_piv, ncols), dtype=int)
+        for p_i, p_val in enumerate(piv):
+            i = p_val // rr
+            b = p_val % rr
+            new[p_i, 0] = i
+            if ncols > 1:
+                new[p_i, 1:] = J_R[b]
+        return new
+
+    def _rand_right(k_from, rk):
+        """Random right index set for modes k_from .. d-1."""
+        ncols = d - k_from
+        if ncols == 0:
+            return np.zeros((rk, 0), dtype=int)
+        return np.column_stack([
+            rng.integers(0, n_list[k_from + j], size=rk)
+            for j in range(ncols)
+        ])
+
+    # ------ helper: SVD rank truncation ---------------------------------
+    def _trunc_rank(s, tol_svd, rmax_local):
+        """Smallest r such that tail energy <= tol^2 * total energy."""
+        p = len(s)
+        if p == 0:
+            return 1
+        s_sq = s ** 2
+        total = np.sum(s_sq)
+        if total == 0:
+            return 1
+        cs = np.cumsum(s_sq[::-1])[::-1]   # cs[j] = sum_{i>=j} s_i^2
+        r_new = int(np.searchsorted(-cs, -(tol_svd * np.sqrt(total)) ** 2))
+        return max(1, min(r_new, rmax_local, p))
+
+    # ====== initialise index sets (random, rank-2) =====================
+    r = [1] + [min(2, n) for n in n_list[:-1]] + [1]
+
+    J_left = [None] * (d + 1)      # J_left[k]: (r_left_k, k)
+    J_right = [None] * (d + 1)     # J_right[k]: (r_right_k, d-k)
+    J_left[0] = np.zeros((1, 0), dtype=int)
+    J_right[d] = np.zeros((1, 0), dtype=int)
+
+    for k in range(d - 2, -1, -1):
+        J_right[k + 1] = _rand_right(k + 1, r[k + 1])
+
+    # ====== initial L->R pass (build cores + J_left, no enrichment) ====
+    cores = [None] * d
+    for k in range(d):
+        nk = n_list[k]
+        rl = J_left[k].shape[0]
+        rr = J_right[k + 1].shape[0] if k < d - 1 else 1
+        idx = _build_idx(k, rl, rr, J_left[k], J_right[k + 1])
+        vals = func(idx)
+        fiber = vals.reshape(rl * nk, rr)
+
+        if k < d - 1:
+            u, s, vt = np.linalg.svd(fiber, full_matrices=False)
+            r_new = _trunc_rank(s, tol, rmax)
+            u_trunc = u[:, :r_new]
+            if u_trunc.shape[0] > r_new:
+                piv, _ = _maxvol(u_trunc)
+                # fiber-based interpolation: fiber ≈ C_raw @ fiber[piv]
+                C_raw = np.linalg.lstsq(
+                    fiber[piv, :].T, fiber.T, rcond=None)[0].T
+            else:
+                piv = np.arange(u_trunc.shape[0])
+                C_raw = np.eye(u_trunc.shape[0])
+            cores[k] = C_raw.reshape(rl, nk, r_new)
+            J_left[k + 1] = _piv_to_left(piv, k, nk, J_left[k])
+        else:
+            cores[k] = fiber.reshape(rl, nk, 1)
+
+    # ====== main alternating sweeps ====================================
+    for swp in range(nswp):
+        max_dx = 0.0
+        do_enrich = (swp < nswp - 1)  # no enrichment on last sweep
+
+        # ---------- R -> L half-sweep (k = d-1 down to 0) ---------------
+        for k in range(d - 1, -1, -1):
+            nk = n_list[k]
+            rl = J_left[k].shape[0]
+            rr = J_right[k + 1].shape[0] if k < d - 1 else 1
+
+            idx = _build_idx(k, rl, rr, J_left[k], J_right[k + 1])
+            vals = func(idx)
+            old_core = cores[k]
+
+            if k > 0:
+                fiber = vals.reshape(rl, nk * rr)
+                u, s, vt = np.linalg.svd(fiber, full_matrices=False)
+                r_new = _trunc_rank(s, tol, rmax)
+
+                # maxvol on V^T transposed for right pivot selection
+                vmat = vt[:r_new, :].T   # (nk*rr, r_new)
+                if vmat.shape[0] > r_new:
+                    piv, _ = _maxvol(vmat)
+                    # fiber-based: fiber ≈ fiber[:, piv] @ R_raw
+                    R_raw = np.linalg.lstsq(
+                        fiber[:, piv], fiber, rcond=None)[0]
+                else:
+                    piv = np.arange(vmat.shape[0])
+                    R_raw = np.eye(vmat.shape[0])
+                cores[k] = R_raw.reshape(r_new, nk, rr)
+                J_right[k] = _piv_to_right(piv, k, nk, rr, J_right[k + 1])
+
+                if do_enrich and kickrank > 0:
+                    n_add = min(kickrank, rmax - J_right[k].shape[0])
+                    if n_add > 0:
+                        J_right[k] = np.vstack([
+                            J_right[k], _rand_right(k, n_add)])
+            else:
+                # k == 0: leftmost site, store full fiber value
+                cores[0] = vals.reshape(1, nk, rr)
+
+            # convergence tracking
+            new_core = cores[k]
+            if old_core is not None and old_core.shape == new_core.shape:
+                nn = np.linalg.norm(new_core)
+                if nn > 0:
+                    max_dx = max(max_dx,
+                                 np.linalg.norm(new_core - old_core) / nn)
+            elif old_core is not None:
+                max_dx = max(max_dx, 1.0)
+
+        # ---------- L -> R half-sweep (k = 0 up to d-1) -----------------
+        for k in range(d):
+            nk = n_list[k]
+            rl = J_left[k].shape[0]
+            rr = J_right[k + 1].shape[0] if k < d - 1 else 1
+
+            idx = _build_idx(k, rl, rr, J_left[k], J_right[k + 1])
+            vals = func(idx)
+            old_core = cores[k]
+
+            if k < d - 1:
+                fiber = vals.reshape(rl * nk, rr)
+                u, s, vt = np.linalg.svd(fiber, full_matrices=False)
+                r_new = _trunc_rank(s, tol, rmax)
+
+                # maxvol on truncated U for left pivot selection
+                u_trunc = u[:, :r_new]
+                if u_trunc.shape[0] > r_new:
+                    piv, _ = _maxvol(u_trunc)
+                    # fiber-based interpolation: fiber ≈ C_raw @ fiber[piv]
+                    C_raw = np.linalg.lstsq(
+                        fiber[piv, :].T, fiber.T, rcond=None)[0].T
+                else:
+                    piv = np.arange(u_trunc.shape[0])
+                    C_raw = np.eye(u_trunc.shape[0])
+                cores[k] = C_raw.reshape(rl, nk, r_new)
+                J_left[k + 1] = _piv_to_left(piv, k, nk, J_left[k])
+
+                if do_enrich and kickrank > 0:
+                    n_add = min(kickrank, rmax - J_left[k + 1].shape[0])
+                    if n_add > 0:
+                        extra = np.zeros((n_add, k + 1), dtype=int)
+                        for j in range(k + 1):
+                            extra[:, j] = rng.integers(
+                                0, n_list[j], size=n_add)
+                        J_left[k + 1] = np.vstack(
+                            [J_left[k + 1], extra])
+            else:
+                # k == d-1: rightmost site, store full fiber value
+                cores[k] = vals.reshape(rl, nk, 1)
+
+            # convergence tracking
+            new_core = cores[k]
+            if old_core is not None and old_core.shape == new_core.shape:
+                nn = np.linalg.norm(new_core)
+                if nn > 0:
+                    max_dx = max(max_dx,
+                                 np.linalg.norm(new_core - old_core) / nn)
+            elif old_core is not None:
+                max_dx = max(max_dx, 1.0)
+
+        actual_r = [c.shape[0] for c in cores] + [1]
+        if verb >= 1:
+            print(f"  [cross swp {swp + 1:2d}]  max_dx={max_dx:.3e}  "
+                  f"ranks={actual_r[1:-1]}")
+        if max_dx < tol and swp > 0:
+            break
+
+    return TTvector(cores).round(tol)
+
+
+# ===================================================================
+# Incremental projection caches
+# ===================================================================
+
+def _leftreduce_matrix(PhiL, x_core, A_core, y_core):
+    """PhiL[k] (rx, ry, rA) + cores -> PhiL[k+1]."""
+    return np.einsum("abp, aic, pijq, bjd -> cdq", PhiL, x_core, A_core, y_core)
+
+
+def _rightreduce_matrix(PhiR, x_core, A_core, y_core):
+    """PhiR[k+1] (rx, ry, rA) + cores -> PhiR[k]."""
+    return np.einsum("aic, pijq, bjd, cdq -> abp", x_core, A_core, y_core, PhiR)
+
+
+def _leftreduce_vector(PhiL, x_core, f_core):
+    """PhiL[k] (rx, rf) + cores -> PhiL[k+1]."""
+    return np.einsum("as, aic, sit -> ct", PhiL, x_core, f_core)
+
+
+def _rightreduce_vector(PhiR, x_core, f_core):
+    """PhiR[k+1] (rx, rf) + cores -> PhiR[k]."""
+    return np.einsum("aic, sit, ct -> as", x_core, f_core, PhiR)
+
+
+# ===================================================================
+# Local operations
+# ===================================================================
+
+def _assemble_local_matrix(PhiL_A, A_core, PhiR_A):
+    """Build full local Galerkin matrix B_i.
+
+    PhiL_A: (rx_L, rx_L, rA_L),  A_core: (rA_L, n, m, rA_R),  PhiR_A: (rx_R, rx_R, rA_R)
+    Returns (rx_L*n*rx_R, rx_L*m*rx_R).
+    """
+    # einsum indices: PhiL(a,b,p) A(p,i,j,q) PhiR(c,d,q) -> (a,i,c, b,j,d)
+    lm = np.einsum("abp, pijq, cdq -> aicbjd", PhiL_A, A_core, PhiR_A)
+    rL, n, rR = lm.shape[0], lm.shape[1], lm.shape[2]
+    m = lm.shape[4]
+    return lm.reshape(rL * n * rR, rL * m * rR)
+
+
+def _assemble_local_rhs(PhiL_f, f_core, PhiR_f):
+    """Build local RHS vector.
+
+    PhiL_f: (rx, rf),  f_core: (rf_L, n, rf_R),  PhiR_f: (rx, rf)
+    Returns (rx_L * n * rx_R,).
+    """
+    b = np.einsum("as, sit, ct -> aic", PhiL_f, f_core, PhiR_f)
+    return b.ravel()
+
+
+def _projected_matvec(sol_vec, PhiL, A_core, PhiR, sol_shape):
+    """General projected matvec (bfun3 analog from TT-Toolbox).
+
+    Computes: res[a,i,c] = sum_{b,j,d,p,q} PhiL[a,b,p] A[p,i,j,q] sol[b,j,d] PhiR[c,d,q]
+
+    PhiL : (out_L, in_L, rA_L)  --  in_L must equal sol_shape[0]
+    PhiR : (out_R, in_R, rA_R)  --  in_R must equal sol_shape[2]
+    sol_shape = (in_L, m, in_R)
+
+    Works for standard (X-X), mixed (X-Z), and (Z-Z) bases.
+    """
+    in_L, m, in_R = sol_shape
+    v = sol_vec.reshape(in_L, m, in_R)
+    # contract sol's right dim (d) with PhiR's 2nd dim (in_R)
+    t = np.einsum("bjd, cdq -> bjcq", v, PhiR)
+    # contract mode (j) and operator right rank (q) with A
+    t = np.einsum("pijq, bjcq -> pibc", A_core, t)
+    # contract sol's left dim (b) and operator left rank (p) with PhiL
+    res = np.einsum("abp, pibc -> aic", PhiL, t)
+    return res.ravel()
+
+
+# ===================================================================
+# Local solver
+# ===================================================================
+
+def _local_solve(
+    PhiL_A, A_core, PhiR_A,
+    rhs, sol_prev, shape_rnr,
+    *,
+    max_full_size: int = 50,
+    local_prec: str = "",
+    local_iters: int = 2,
+    local_restart: int = 40,
+    loctol: float = 1e-2,
+):
+    """Solve local projected system B_i x = rhs.
+
+    Uses direct solve for small systems, GMRES for large ones.
+    """
+    rL, m_loc, rR = shape_rnr
+    sz = rL * m_loc * rR
+
+    if sz <= max_full_size ** 2:
+        # Direct solve
+        B = _assemble_local_matrix(PhiL_A, A_core, PhiR_A)
+        if B.shape[0] == B.shape[1]:
+            try:
+                sol = np.linalg.solve(B, rhs)
+            except np.linalg.LinAlgError:
+                sol, *_ = np.linalg.lstsq(B, rhs, rcond=None)
+        else:
+            sol, *_ = np.linalg.lstsq(B, rhs, rcond=None)
+    else:
+        # GMRES with matrix-free matvec
+        n_out = _assemble_local_rhs_size(PhiL_A, A_core, PhiR_A)
+        A_op = LinearOperator(
+            (n_out, sz),
+            matvec=lambda v: _projected_matvec(v, PhiL_A, A_core, PhiR_A, shape_rnr),
+        )
+
+        # Preconditioner
+        M_op = _build_precond(local_prec, PhiL_A, A_core, PhiR_A, shape_rnr)
+
+        sol, info = gmres(
+            A_op, rhs,
+            x0=sol_prev,
+            rtol=loctol,
+            restart=min(local_restart, sz),
+            maxiter=local_iters,
+            M=M_op,
+        )
+        if info != 0 and M_op is None and local_prec:
+            M_op = _build_precond("ljacobi", PhiL_A, A_core, PhiR_A, shape_rnr)
+            sol, info = gmres(
+                A_op, rhs,
+                x0=sol,
+                rtol=loctol,
+                restart=min(local_restart, sz),
+                maxiter=local_iters,
+                M=M_op,
+            )
+    return sol
+
+
+def _assemble_local_rhs_size(PhiL_A, A_core, PhiR_A):
+    """Output dimension of local matvec."""
+    return PhiL_A.shape[0] * A_core.shape[1] * PhiR_A.shape[0]
+
+
+def _build_precond(name, PhiL_A, A_core, PhiR_A, shape_rnr):
+    """Dispatch to the requested preconditioner builder."""
+    if name == "rjacobi":
+        return _build_rjacobi_precond(PhiL_A, A_core, PhiR_A, shape_rnr)
+    if name == "ljacobi":
+        return _build_ljacobi_precond(PhiL_A, A_core, PhiR_A, shape_rnr)
+    if name == "cjacobi":
+        return _build_cjacobi_precond(PhiL_A, A_core, PhiR_A, shape_rnr)
+    return None
+
+
+def _build_rjacobi_precond(PhiL_A, A_core, PhiR_A, shape_rnr):
+    """Right block-Jacobi preconditioner (diagonal of B_i).
+
+    Matrix-free: extracts diagonal blocks via _extract_block_diag and
+    takes element-wise diagonal, avoiding full B assembly.
+    """
+    rL, m, rR = shape_rnr
+    n = A_core.shape[1]
+
+    # blocks[a,c,i,j] for a=0..rL_eff-1, c=0..rR_eff-1, i=0..n-1, j=0..m-1
+    blocks = _extract_block_diag(PhiL_A, A_core, PhiR_A, rL, rR)
+    rL_eff, rR_eff = blocks.shape[0], blocks.shape[1]
+
+    # Diagonal of B: B[a*n*rR + i*rR + c, a*m*rR + j*rR + c] for i==j
+    # Within each (a,c) block, the n×m sub-matrix diagonal is blocks[a,c,i,i]
+    nm = min(n, m)
+    diag_B = np.zeros(rL_eff * n * rR_eff)
+    for a in range(rL_eff):
+        for c in range(rR_eff):
+            for i in range(nm):
+                diag_B[a * n * rR_eff + i * rR_eff + c] = blocks[a, c, i, i]
+
+    diag_B = np.where(np.abs(diag_B) > 1e-14, diag_B, 1.0)
+    inv_diag = 1.0 / diag_B
+    sz = rL_eff * n * rR_eff
+
+    return LinearOperator(
+        (sz, sz),
+        matvec=lambda v: inv_diag * v,
+    )
+
+
+def _extract_block_diag(PhiL_A, A_core, PhiR_A, rL, rR):
+    """Extract n×m diagonal blocks of local matrix indexed by (left_rank, right_rank).
+
+    Block (a,c)[i,j] = Σ_{p,q} PhiL[a,a,p] · A[p,i,j,q] · PhiR[c,c,q].
+    Returns array of shape (rL_eff, rR_eff, n, m).
+    """
+    rL_eff = min(rL, PhiL_A.shape[0], PhiL_A.shape[1])
+    rR_eff = min(rR, PhiR_A.shape[0], PhiR_A.shape[1])
+    PhiL_diag = PhiL_A[np.arange(rL_eff), np.arange(rL_eff), :]
+    PhiR_diag = PhiR_A[np.arange(rR_eff), np.arange(rR_eff), :]
+    return np.einsum("ap, pijq, cq -> acij", PhiL_diag, A_core, PhiR_diag)
+
+
+def _build_ljacobi_precond(PhiL_A, A_core, PhiR_A, shape_rnr):
+    """Left block-Jacobi preconditioner.
+
+    Extracts n×n diagonal blocks of B indexed by (left_rank, right_rank) pairs
+    and inverts each block.  More powerful than rjacobi for systems where
+    intra-mode coupling is strong.
+
+    Note: only correct when n_k == m_k (square mode sizes).
+    """
+    rL, m, rR = shape_rnr
+    n = A_core.shape[1]
+    blocks = _extract_block_diag(PhiL_A, A_core, PhiR_A, rL, rR)
+    rL_eff, rR_eff = blocks.shape[0], blocks.shape[1]
+
+    # inv_blocks shape: (rL_eff, rR_eff, n, n) — inverse of each n×n block
+    inv_blocks = np.empty((rL_eff, rR_eff, n, n))
+    for a in range(rL_eff):
+        for c in range(rR_eff):
+            blk = blocks[a, c]  # (n, m)
+            try:
+                inv_blocks[a, c] = np.linalg.inv(blk) if n == m else np.linalg.pinv(blk)
+            except np.linalg.LinAlgError:
+                inv_blocks[a, c] = np.linalg.pinv(blk)
+
+    sz = rL_eff * n * rR_eff
+
+    def matvec(v):
+        w = v.reshape(rL_eff, n, rR_eff)
+        return np.einsum("acij, ajc -> aic", inv_blocks, w).ravel()
+
+    return LinearOperator((sz, sz), matvec=matvec)
+
+
+def _build_cjacobi_precond(PhiL_A, A_core, PhiR_A, shape_rnr):
+    """Centered block-Jacobi preconditioner.
+
+    Same block extraction as ljacobi, but symmetrizes each block via
+    B_sym = (B + B^T)/2 before inversion.  Better suited for nearly-symmetric
+    operators where small non-symmetric perturbations degrade convergence.
+    """
+    rL, m, rR = shape_rnr
+    n = A_core.shape[1]
+    blocks = _extract_block_diag(PhiL_A, A_core, PhiR_A, rL, rR)
+    rL_eff, rR_eff = blocks.shape[0], blocks.shape[1]
+
+    inv_blocks = np.empty((rL_eff, rR_eff, n, n))
+    for a in range(rL_eff):
+        for c in range(rR_eff):
+            blk = blocks[a, c]
+            blk_sym = 0.5 * (blk + blk.T)
+            try:
+                inv_blocks[a, c] = np.linalg.inv(blk_sym)
+            except np.linalg.LinAlgError:
+                inv_blocks[a, c] = np.linalg.pinv(blk_sym)
+
+    sz = rL_eff * n * rR_eff
+
+    def matvec(v):
+        w = v.reshape(rL_eff, n, rR_eff)
+        return np.einsum("acij, ajc -> aic", inv_blocks, w).ravel()
+
+    return LinearOperator((sz, sz), matvec=matvec)
+
+
+# ===================================================================
+# SVD truncation strategies
+# ===================================================================
+
+def _chop_svd_fro(s, loctol):
+    """Frobenius-norm truncation: find minimal rank r such that
+    ||s[r:]||_F <= loctol * ||s||_F."""
+    if len(s) == 0:
+        return 1
+    norm_s = np.linalg.norm(s)
+    if norm_s == 0:
+        return 1
+    s2_cumrev = np.cumsum(s[::-1] ** 2)
+    thr = (loctol * norm_s) ** 2
+    idx = np.searchsorted(s2_cumrev, thr)
+    r = len(s) - idx
+    return max(r, 1)
+
+
+def _chop_svd_res(
+    U, s, Vt, rhs, PhiL_A, A_core, PhiR_A, shape_rnr,
+    loctol, res_new, resid_damp, rz_next, rmax,
+):
+    """Residual-based truncation: find minimal rank r such that
+    local residual stays below threshold."""
+    rL, m, rR = shape_rnr
+
+    # Threshold: the residual after truncation should not exceed this
+    threshold = max(loctol, res_new * resid_damp)
+
+    # Starting rank: previous rank minus enrichment rank (to avoid monotonic growth)
+    r = max(1, min(rL * m, rR) - rz_next)
+
+    # Determine direction: evaluate residual at current r
+    def eval_res_at_rank(rr):
+        rr = max(1, min(rr, len(s)))
+        sol_r = (U[:, :rr] * s[:rr]) @ Vt[:rr, :]
+        mv = _projected_matvec(sol_r.ravel(), PhiL_A, A_core, PhiR_A, shape_rnr)
+        return np.linalg.norm(rhs - mv) / (np.linalg.norm(rhs) + 1e-300)
+
+    r = min(r, len(s))
+    res_cur = eval_res_at_rank(r)
+
+    if res_cur < threshold:
+        drank = -1  # rank overestimated, try to decrease
+    else:
+        drank = +1  # residual too large, increase rank
+
+    for _ in range(len(s)):
+        r_next = r + drank
+        if r_next < 1 or r_next > len(s):
+            break
+        res_next = eval_res_at_rank(r_next)
+        if drank > 0 and res_next < threshold:
+            r = r_next
+            break
+        if drank < 0 and res_next >= threshold:
+            break  # keep current r (last good)
+        r = r_next
+
+    return max(1, min(r, rmax))
+
+
+# ===================================================================
+# AMEn solver
+# ===================================================================
+
+def amen_solve(
+    A: TTmatrix,
+    f: TTvector,
+    x0: Optional[TTvector] = None,
+    *,
+    tol: float = 1e-6,
+    nswp: int = 20,
+    kickrank: int = 4,
+    kickrank2: int = 0,
+    rmax: int = 1000,
+    trunc_norm: str = "res",
+    local_prec: str = "",
+    local_iters: int = 2,
+    local_restart: int = 40,
+    max_full_size: int = 50,
+    resid_damp: float = 2.0,
+    aux: Optional[List[TTvector]] = None,
+    verb: int = 1,
+) -> TTvector:
+    """Solve TT linear system  A x = f  via AMEn.
+
+    Full port of amen_solve2 from TT-Toolbox (Dolgov & Savostyanov).
+
+    Parameters
+    ----------
+    A : TTmatrix
+    f : TTvector
+    x0 : TTvector, optional
+        Initial guess (default: random rank-2).
+    tol : float
+        Convergence tolerance.
+    nswp : int
+        Maximum number of sweeps.
+    kickrank : int
+        Rank of the residual Z-tensor for enrichment (0 = disable).
+    kickrank2 : int
+        Secondary random enrichment rank for Z itself.
+    rmax : int
+        Hard upper bound on TT-ranks.
+    trunc_norm : str
+        'fro' -- Frobenius-norm SVD truncation.
+        'res' -- residual-based adaptive rank selection.
+    local_prec : str
+        '' | 'rjacobi' | 'ljacobi' | 'cjacobi' -- local preconditioner for GMRES.
+        rjacobi: diagonal of B.  ljacobi: n×n block-diagonal of B.
+        cjacobi: symmetrized n×n block-diagonal (B+B^T)/2.
+    local_iters : int
+        GMRES restarts.
+    local_restart : int
+        GMRES restart length.
+    max_full_size : int
+        Threshold: direct solve if local system < max_full_size^2.
+    resid_damp : float
+        Gap factor between local solve accuracy and truncation.
+    aux : list of TTvector, optional
+        Auxiliary vectors for enrichment.
+    verb : int
+        Verbosity (0=silent, 1=per-sweep, 2=per-core).
+
+    Returns
+    -------
+    TTvector -- approximate solution.
+    """
+    d = f.d
+    n_list = f.n
+    assert A.d == d, f"A.d={A.d} != f.d={d}"
+    assert A.n == f.n, f"A.n={A.n} != f.n={f.n}"
+    assert A.m == f.n, f"A.m={A.m} != f.n={f.n} (non-square operator not supported)"
+    if aux is not None:
+        for i, u in enumerate(aux):
+            assert u.d == d, f"aux[{i}].d={u.d} != f.d={d}"
+            assert u.n == f.n, f"aux[{i}].n={u.n} != f.n={f.n}"
+    rng = np.random.default_rng(0)
+    loctol = tol / math.sqrt(d)
+
+    # ---- Initialize x ----
+    if x0 is not None:
+        x = x0.copy()
+    else:
+        x = tt_rand(n_list, r=2, seed=42)
+    x.orthogonalize("rl")
+
+    # ---- Initialize Z (residual TT) ----
+    z = None
+    if kickrank > 0:
+        z = tt_rand(n_list, r=kickrank, seed=1)
+        z.orthogonalize("rl")
+
+    # ---- Build initial RIGHT projection caches ----
+    XAX_R = [None] * (d + 1)
+    XY_R = [None] * (d + 1)
+    XAX_R[d] = np.ones((1, 1, 1))
+    XY_R[d] = np.ones((1, 1))
+    for k in range(d - 1, -1, -1):
+        XAX_R[k] = _rightreduce_matrix(XAX_R[k + 1], x.cores[k], A.cores[k], x.cores[k])
+        XY_R[k] = _rightreduce_vector(XY_R[k + 1], x.cores[k], f.cores[k])
+
+    ZAX_R = [None] * (d + 1)
+    ZY_R = [None] * (d + 1)
+    if z is not None:
+        ZAX_R[d] = np.ones((1, 1, 1))
+        ZY_R[d] = np.ones((1, 1))
+        for k in range(d - 1, -1, -1):
+            ZAX_R[k] = _rightreduce_matrix(ZAX_R[k + 1], z.cores[k], A.cores[k], x.cores[k])
+            ZY_R[k] = _rightreduce_vector(ZY_R[k + 1], z.cores[k], f.cores[k])
+
+    # Aux caches: XU_R[a][k] = <x_{k:}, aux_a_{k:}>, XU_L[a][k] = <x_{:k}, aux_a_{:k}>
+    n_aux = len(aux) if aux is not None else 0
+    XU_R = []
+    for a_idx in range(n_aux):
+        cache = [None] * (d + 1)
+        cache[d] = np.ones((1, 1))
+        for k in range(d - 1, -1, -1):
+            cache[k] = _rightreduce_vector(cache[k + 1], x.cores[k], aux[a_idx].cores[k])
+        XU_R.append(cache)
+
+    # Left caches (identity at position 0)
+    XAX_L = [None] * (d + 1)
+    XY_L = [None] * (d + 1)
+    XAX_L[0] = np.ones((1, 1, 1))
+    XY_L[0] = np.ones((1, 1))
+    ZAX_L = [None] * (d + 1)
+    ZY_L = [None] * (d + 1)
+    if z is not None:
+        ZAX_L[0] = np.ones((1, 1, 1))
+        ZY_L[0] = np.ones((1, 1))
+    XU_L = []
+    for a_idx in range(n_aux):
+        cache = [None] * (d + 1)
+        cache[0] = np.ones((1, 1))
+        XU_L.append(cache)
+
+    # ---- Main sweep loop ----
+    last_sweep = False
+
+    for swp in range(1, nswp + 1):
+        errs = np.zeros(d)
+        resids = np.zeros(d)
+
+        # ===========================================================
+        # PHASE 1: RIGHT-TO-LEFT (warmup)
+        # ===========================================================
+        for k in range(d - 1, 0, -1):
+
+            # --- Update z[k] from caches (skip if left caches unavailable) ---
+            if z is not None and ZAX_L[k] is not None and ZY_L[k] is not None:
+                nk = n_list[k]
+                rz0_k = z.cores[k].shape[0]
+                rz1_k = z.cores[k].shape[2]
+
+                # f projected into Z-Z basis
+                crzy = np.einsum(
+                    "as, sit, ct -> aic",
+                    ZY_L[k], f.cores[k], ZY_R[k + 1],
+                )  # (rz0_k, nk, rz1_k) — only if ZY dims match z dims
+
+                # Ax projected into Z-Z basis
+                # ZAX_L[k]: (rz_k, rx_k, rA_k), ZAX_R[k+1]: (rz_{k+1}, rx_{k+1}, rA_{k+1})
+                rx_k = x.cores[k].shape[0]
+                rx_k1 = x.cores[k].shape[2]
+                crzAx = _projected_matvec(
+                    x.cores[k].ravel(),
+                    ZAX_L[k], A.cores[k], ZAX_R[k + 1],
+                    (rx_k, A.cores[k].shape[2], rx_k1),
+                )
+                # Output shape: (ZAX_L[k].shape[0], n, ZAX_R[k+1].shape[0])
+                out_L = ZAX_L[k].shape[0]
+                out_R = ZAX_R[k + 1].shape[0]
+                crzAx = crzAx.reshape(out_L, A.cores[k].shape[1], out_R)
+
+                crz = crzy - crzAx
+                rz0_eff = crz.shape[0]
+                rz1_eff = crz.shape[2]
+                crz_mat = crz.reshape(rz0_eff, nk * rz1_eff)
+
+                # Secondary enrichment (kickrank2)
+                if kickrank2 > 0 and rz0_eff > kickrank2:
+                    U_z2, _, _ = np.linalg.svd(crz_mat, full_matrices=False)
+                    keep2 = max(rz0_eff - kickrank2, 1)
+                    crz_mat = np.vstack([
+                        U_z2[:, :keep2].T @ crz_mat,
+                        rng.standard_normal((kickrank2, nk * rz1_eff)),
+                    ])
+
+                # Right-orthogonalize z[k], cap rank to kickrank
+                Q, R = np.linalg.qr(crz_mat.T, mode="reduced")
+                rz_new = Q.shape[1]
+                rz_cap = kickrank + kickrank2
+                if rz_new > rz_cap:
+                    Uz, sz, Vtz = np.linalg.svd(R, full_matrices=False)
+                    rz_new = rz_cap
+                    Q = Q @ Uz[:, :rz_new]
+                    R = (sz[:rz_new, None] * Vtz[:rz_new, :])
+                z.cores[k] = Q.T.reshape(rz_new, nk, rz1_eff)
+                rz0_prev, nk_prev, rz1_prev = z.cores[k - 1].shape
+                z.cores[k - 1] = (
+                    z.cores[k - 1].reshape(rz0_prev * nk_prev, rz1_prev) @ R.T
+                ).reshape(rz0_prev, nk_prev, rz_new)
+
+            # --- Right-orthogonalize x[k] ---
+            x.right_orth_at(k)
+
+            # --- Rebuild right caches ---
+            XAX_R[k] = _rightreduce_matrix(XAX_R[k + 1], x.cores[k], A.cores[k], x.cores[k])
+            XY_R[k] = _rightreduce_vector(XY_R[k + 1], x.cores[k], f.cores[k])
+            if z is not None:
+                ZAX_R[k] = _rightreduce_matrix(ZAX_R[k + 1], z.cores[k], A.cores[k], x.cores[k])
+                ZY_R[k] = _rightreduce_vector(ZY_R[k + 1], z.cores[k], f.cores[k])
+            for a_idx in range(n_aux):
+                XU_R[a_idx][k] = _rightreduce_vector(
+                    XU_R[a_idx][k + 1], x.cores[k], aux[a_idx].cores[k],
+                )
+
+        # ===========================================================
+        # PHASE 2: LEFT-TO-RIGHT (solve + enrich)
+        # ===========================================================
+        for k in range(d):
+            rx_L = x.cores[k].shape[0]
+            rx_R = x.cores[k].shape[2]
+            nk = n_list[k]
+            m_k = A.cores[k].shape[2]
+
+            # --- Assemble local RHS ---
+            rhs = _assemble_local_rhs(XY_L[k], f.cores[k], XY_R[k + 1])
+            norm_rhs = np.linalg.norm(rhs) + 1e-300
+
+            # --- Save previous solution ---
+            sol_prev = x.cores[k].ravel().copy()
+
+            # --- Pre-solve local residual (by design, matches TT-Toolbox convention) ---
+            shape_rnr = (rx_L, m_k, rx_R)
+            mv_prev = _projected_matvec(
+                sol_prev, XAX_L[k], A.cores[k], XAX_R[k + 1], shape_rnr,
+            )
+            resids[k] = np.linalg.norm(rhs - mv_prev) / norm_rhs
+
+            # --- Local solve ---
+            sol = _local_solve(
+                XAX_L[k], A.cores[k], XAX_R[k + 1],
+                rhs, sol_prev, shape_rnr,
+                max_full_size=max_full_size,
+                local_prec=local_prec,
+                local_iters=local_iters,
+                local_restart=local_restart,
+                loctol=loctol / max(resid_damp, 1.0),
+            )
+
+            # --- Solution change ---
+            sol_norm = np.linalg.norm(sol) + 1e-300
+            if len(sol) == len(sol_prev):
+                errs[k] = np.linalg.norm(sol - sol_prev) / sol_norm
+            else:
+                errs[k] = 1.0
+
+            if verb >= 2:
+                print(f"  [swp {swp}, core {k}] resid={resids[k]:.2e} "
+                      f"err={errs[k]:.2e} rx=[{rx_L},{rx_R}]")
+
+            # --- Truncation + Enrichment + White's prediction ---
+            if k < d - 1:
+                sol_mat = sol.reshape(rx_L * nk, rx_R)
+                U, s, Vt = np.linalg.svd(sol_mat, full_matrices=False)
+
+                # Determine truncation rank
+                rz_next = z.cores[k].shape[2] if z is not None else 0
+                if trunc_norm == "fro":
+                    r = min(_chop_svd_fro(s, loctol), rmax)
+                else:
+                    res_new_mv = _projected_matvec(
+                        sol, XAX_L[k], A.cores[k], XAX_R[k + 1], shape_rnr,
+                    )
+                    res_new = np.linalg.norm(rhs - res_new_mv) / norm_rhs
+                    r = _chop_svd_res(
+                        U, s, Vt, rhs,
+                        XAX_L[k], A.cores[k], XAX_R[k + 1], shape_rnr,
+                        loctol, res_new, resid_damp, rz_next, rmax,
+                    )
+
+                U_trunc = U[:, :r]                            # (rx_L*nk, r)
+                V_trunc = s[:r, None] * Vt[:r, :]             # (r, rx_R)
+
+                # --- Z-enrichment ---
+                if z is not None and kickrank > 0 and not last_sweep:
+                    rz_R = ZAX_R[k + 1].shape[0]  # output right dim for mixed basis
+
+                    # f in mixed (X-left, Z-right) basis
+                    crzy_e = _assemble_local_rhs(XY_L[k], f.cores[k], ZY_R[k + 1])
+
+                    # A*sol in mixed basis
+                    crzAx_e = _projected_matvec(
+                        sol, XAX_L[k], A.cores[k], ZAX_R[k + 1],
+                        (rx_L, m_k, rx_R),
+                    )
+                    # Both have size (rx_L * nk * rz_R)
+                    crz_e = (crzy_e - crzAx_e).reshape(rx_L * nk, rz_R)
+
+                    U_enriched = np.column_stack([U_trunc, crz_e])
+                else:
+                    U_enriched = U_trunc
+
+                # --- Aux enrichment ---
+                if aux is not None and not last_sweep:
+                    for a_idx, aux_vec in enumerate(aux):
+                        cr_aux = _assemble_local_rhs(
+                            XU_L[a_idx][k], aux_vec.cores[k], XU_R[a_idx][k + 1],
+                        ).reshape(rx_L * nk, -1)
+                        U_enriched = np.column_stack([U_enriched, cr_aux])
+
+                # --- QR re-orthogonalization ---
+                U_new, RV = np.linalg.qr(U_enriched, mode="reduced")
+                r_new = U_new.shape[1]
+
+                # White's prediction: U_enriched[:, :r] = U_trunc = U_new @ RV[:, :r]
+                # Original solution = U_trunc @ V_trunc = U_new @ RV[:, :r] @ V_trunc
+                V_new = RV[:, :r] @ V_trunc   # (r_new, rx_R)
+
+                # --- Enforce rmax (enrichment may have pushed rank above) ---
+                if r_new > rmax:
+                    Uc, sc, Vct = np.linalg.svd(V_new, full_matrices=False)
+                    rkeep = min(rmax, len(sc))
+                    U_new = U_new @ Uc[:, :rkeep]
+                    V_new = sc[:rkeep, None] * Vct[:rkeep, :]
+                    r_new = rkeep
+
+                # Update x[k] and x[k+1]
+                x.cores[k] = U_new.reshape(rx_L, nk, r_new)
+                nk1 = n_list[k + 1]
+                rx_R_next = x.cores[k + 1].shape[2]
+                cr_next = x.cores[k + 1].reshape(rx_R, nk1 * rx_R_next)
+                x.cores[k + 1] = (V_new @ cr_next).reshape(r_new, nk1, rx_R_next)
+
+                # --- Left-orthogonalize z[k] ---
+                if z is not None and kickrank > 0:
+                    rz0_k, nk_z, rz1_k = z.cores[k].shape
+                    crz_lo = z.cores[k].reshape(rz0_k * nk_z, rz1_k)
+
+                    if kickrank2 > 0 and rz1_k > kickrank2:
+                        _, _, Vt_z = np.linalg.svd(crz_lo, full_matrices=False)
+                        keep2 = max(rz1_k - kickrank2, 1)
+                        crz_lo = np.column_stack([
+                            crz_lo @ Vt_z[:keep2, :].T,
+                            rng.standard_normal((rz0_k * nk_z, kickrank2)),
+                        ])
+
+                    Q_z, R_z = np.linalg.qr(crz_lo, mode="reduced")
+                    rz_new = Q_z.shape[1]
+                    rz_cap = kickrank + kickrank2
+                    if rz_new > rz_cap:
+                        Uz2, sz2, Vtz2 = np.linalg.svd(R_z, full_matrices=False)
+                        rz_new = rz_cap
+                        Q_z = Q_z @ Uz2[:, :rz_new]
+                        R_z = sz2[:rz_new, None] * Vtz2[:rz_new, :]
+                    z.cores[k] = Q_z.reshape(rz0_k, nk_z, rz_new)
+                    if k + 1 < d:
+                        rz0_n, nk1_z, rz1_n = z.cores[k + 1].shape
+                        z.cores[k + 1] = (
+                            R_z @ z.cores[k + 1].reshape(rz0_n, nk1_z * rz1_n)
+                        ).reshape(rz_new, nk1_z, rz1_n)
+
+            else:
+                # Last core
+                x.cores[k] = sol.reshape(rx_L, nk, 1)
+
+            # --- Update LEFT caches ---
+            XAX_L[k + 1] = _leftreduce_matrix(
+                XAX_L[k], x.cores[k], A.cores[k], x.cores[k],
+            )
+            XY_L[k + 1] = _leftreduce_vector(XY_L[k], x.cores[k], f.cores[k])
+            if z is not None:
+                ZAX_L[k + 1] = _leftreduce_matrix(
+                    ZAX_L[k], z.cores[k], A.cores[k], x.cores[k],
+                )
+                ZY_L[k + 1] = _leftreduce_vector(ZY_L[k], z.cores[k], f.cores[k])
+            for a_idx in range(n_aux):
+                XU_L[a_idx][k + 1] = _leftreduce_vector(
+                    XU_L[a_idx][k], x.cores[k], aux[a_idx].cores[k],
+                )
+
+        # ===========================================================
+        # Convergence check
+        # ===========================================================
+        max_err = float(np.max(errs))
+        max_res = float(np.max(resids))
+        max_rank = max(x.r)
+
+        if verb >= 1:
+            print(
+                f"[sweep {swp:02d}]  max_dx={max_err:.3e}  "
+                f"max_res={max_res:.3e}  max_rank={max_rank}"
+            )
+
+        if last_sweep:
+            break
+        if trunc_norm == "fro" and max_err < tol:
+            last_sweep = True
+        elif trunc_norm == "res" and max_res < tol:
+            last_sweep = True
+        elif max_err < tol and max_res < tol:
+            last_sweep = True
+
+    return x
+
+
+# ===================================================================
+# Problem library — transparent input specification
+# ===================================================================
+#
+# Each problem_*() returns a dict:
+#   A       : TTmatrix  — operator
+#   f       : TTvector  — right-hand side
+#   exact   : np.ndarray or None — exact dense solution (for error check)
+#   desc    : str       — human-readable description
+#   N       : int       — total number of unknowns
+#   dim     : int       — number of QTT cores
+#
+# To define a new problem, copy any function below and change:
+#   1) the operator construction  (A = ...)
+#   2) the RHS construction       (f = ...)
+#   3) the exact solution          (exact = ... or None)
+# Everything else (solver call, error reporting) stays the same.
+# ===================================================================
+
+def problem_poisson_1d(dim: int = 10) -> dict:
+    """1-D Poisson: -u'' = 1 on [0,1], Dirichlet BCs.
+
+    Exact solution: u(x) = x(1-x)/2.
+    """
+    N = 2 ** dim
+    h = 1.0 / (N + 1)
+    grid = np.arange(1, N + 1) * h
+
+    A = qtt_laplace(dim, h)
+    f = tt_svd(np.ones(N).reshape([2] * dim), eps=1e-14)
+    exact = 0.5 * grid * (1.0 - grid)
+
+    return dict(A=A, f=f, exact=exact, N=N, dim=dim,
+                desc=f"1D Poisson  -u'' = 1,  N={N}")
+
+
+def problem_helmholtz_1d(dim: int = 10, kappa: float = 1.0) -> dict:
+    """1-D Helmholtz: -u'' + κ²u = 1 on [0,1], Dirichlet BCs.
+
+    Exact solution (κ>0):
+        u(x) = (1 - cosh(κ(x - 1/2)) / cosh(κ/2)) / κ².
+    """
+    N = 2 ** dim
+    h = 1.0 / (N + 1)
+    grid = np.arange(1, N + 1) * h
+
+    L = qtt_laplace(dim, h)
+    I_op = qtt_identity(dim) * (kappa * kappa)
+    A = L + I_op
+
+    f = tt_svd(np.ones(N).reshape([2] * dim), eps=1e-14)
+    exact = (1.0 - np.cosh(kappa * (grid - 0.5)) / np.cosh(kappa * 0.5)) / (kappa ** 2)
+
+    return dict(A=A, f=f, exact=exact, N=N, dim=dim,
+                desc=f"1D Helmholtz  -u'' + {kappa**2:.1f}*u = 1,  N={N}")
+
+
+def problem_poisson_2d(dim_per_axis: int = 5) -> dict:
+    """2-D Poisson: -(u_xx + u_yy) = 1 on [0,1]², Dirichlet BCs.
+
+    Built as Kronecker sum:  A = L_x ⊗ I_y  +  I_x ⊗ L_y.
+    Note: for dim_per_axis=d, total unknowns N = 2^d × 2^d = 2^(2d).
+    Exact solution not provided (use residual-based checking).
+    """
+    d = dim_per_axis
+    N_1d = 2 ** d
+    h = 1.0 / (N_1d + 1)
+
+    L_1d = qtt_laplace(d, h)
+    I_1d = qtt_identity(d)
+
+    A = tt_kron_mat(L_1d, I_1d) + tt_kron_mat(I_1d, L_1d)
+
+    # f = 1 everywhere, as Kronecker product of two 1-d all-ones
+    f1 = tt_svd(np.ones(N_1d).reshape([2] * d), eps=1e-14)
+    f = tt_kron_vec(f1, f1)
+
+    return dict(A=A, f=f, exact=None, N=N_1d * N_1d, dim=2 * d,
+                desc=f"2D Poisson  -(u_xx+u_yy) = 1,  {N_1d}x{N_1d}")
+
+
+def problem_convdiff_1d(dim: int = 8, peclet: float = 10.0) -> dict:
+    """1-D convection-diffusion: -u'' + Pe·u' = 1 on [0,1], Dirichlet BCs.
+
+    Non-symmetric operator (upwind first derivative).
+    Built via dense_to_ttmatrix for moderate sizes.
+    Exact solution (Pe>0):
+        u(x) = (x - (1 - exp(Pe·x)) / (1 - exp(Pe))) / Pe.
+    """
+    N = 2 ** dim
+    h = 1.0 / (N + 1)
+    grid = np.arange(1, N + 1) * h
+
+    # Dense Laplacian
+    diag_main = np.full(N, 2.0 / (h * h))
+    diag_off = np.full(N - 1, -1.0 / (h * h))
+    L_dense = np.diag(diag_main) + np.diag(diag_off, -1) + np.diag(diag_off, 1)
+
+    # Dense upwind gradient: (u_i - u_{i-1}) / h
+    G_dense = np.diag(np.full(N, 1.0 / h)) + np.diag(np.full(N - 1, -1.0 / h), -1)
+
+    A_dense = L_dense + peclet * G_dense
+    n_list = [2] * dim
+    A = dense_to_ttmatrix(A_dense, n_list, n_list, eps=1e-12)
+
+    rhs_dense = np.ones(N)
+    f = tt_svd(rhs_dense.reshape(n_list), eps=1e-14)
+
+    # Exact solution
+    if abs(peclet) > 1e-12:
+        exact = (grid - (1.0 - np.exp(peclet * grid)) / (1.0 - np.exp(peclet))) / peclet
+    else:
+        exact = 0.5 * grid * (1.0 - grid)
+
+    return dict(A=A, f=f, exact=exact, N=N, dim=dim,
+                desc=f"1D ConvDiff  -u'' + {peclet:.0f}*u' = 1,  N={N}")
+
+
+# ===================================================================
+# Test runner
+# ===================================================================
+
+def run_test(problem: dict, tol: float = 1e-6, label: str = "", **solver_kw) -> dict:
+    """Run AMEn on a problem dict and report results.
+
+    Parameters
+    ----------
+    problem : dict from any problem_*() function.
+    tol : solver tolerance.
+    label : optional label printed in the header.
+    **solver_kw : extra kwargs forwarded to amen_solve.
+
+    Returns
+    -------
+    dict with keys: x, rel_res, err_inf (if exact available), converged.
+    """
+    A, f = problem["A"], problem["f"]
+    exact = problem.get("exact")
+    desc = problem.get("desc", "")
+    header = f"=== {label}: {desc} ===" if label else f"=== {desc} ==="
+    print(header)
+    print(f"Operator: {A}")
+    print(f"RHS     : {f}")
+    print()
+
+    kw = dict(tol=tol, nswp=25, kickrank=4, verb=1)
+    kw.update(solver_kw)
+    x = amen_solve(A, f, **kw)
+
+    Ax = (A @ x).round(1e-13)
+    rel_res = (f - Ax).round(1e-13).norm() / (f.norm() + 1e-300)
+
+    converged = rel_res < tol * 10
+    result = dict(x=x, rel_res=rel_res, converged=converged)
+
+    print()
+    print(f"  Solution : {x}")
+    print(f"  rel_res  = {rel_res:.3e}  (tol={tol:.0e})")
+
+    if exact is not None:
+        sol_full = x.full().ravel()
+        err_inf = float(np.max(np.abs(sol_full - exact)))
+        err_2 = float(np.linalg.norm(sol_full - exact))
+        print(f"  err_inf  = {err_inf:.3e}")
+        print(f"  err_2    = {err_2:.3e}")
+        result["err_inf"] = err_inf
+        result["err_2"] = err_2
+
+    status = "PASS" if converged else "FAIL"
+    print(f"  Result   : {status}")
+    print("-" * 48)
+    print()
+    return result
+
+
+def run_all_tests():
+    """Run the standard test suite and print a summary."""
+    tests = [
+        ("Poisson-1D",    problem_poisson_1d(dim=10),           dict(tol=1e-8)),
+        ("Helmholtz-1D",  problem_helmholtz_1d(dim=10, kappa=2.0), dict(tol=1e-6)),
+        ("Poisson-2D",    problem_poisson_2d(dim_per_axis=4),   dict(tol=1e-4)),
+        ("ConvDiff-1D",   problem_convdiff_1d(dim=8, peclet=5.0),
+                          dict(tol=1e-6, local_prec="ljacobi")),
+    ]
+
+    print("=" * 60)
+    print("AMEn Test Suite")
+    print("=" * 60)
+    print()
+
+    results = {}
+    for label, prob, kw in tests:
+        try:
+            results[label] = run_test(prob, label=label, **kw)
+        except Exception as e:
+            print(f"  FAILED: {label}: {e}")
+            traceback.print_exc()
+            print()
+            results[label] = dict(converged=False, error=str(e))
+
+    # Summary table
+    print()
+    print("=" * 60)
+    print(f"{'Test':<16} {'rel_res':>10} {'err_inf':>10} {'Status':>10}")
+    print("-" * 60)
+    for label, res in results.items():
+        rr = f"{res.get('rel_res', float('nan')):.2e}" if "rel_res" in res else "N/A"
+        ei = f"{res.get('err_inf', float('nan')):.2e}" if "err_inf" in res else "---"
+        status = "OK" if res.get("converged") else "FAIL"
+        print(f"{label:<16} {rr:>10} {ei:>10} {status:>10}")
+    print("=" * 60)
+    return results
+
+
+if __name__ == "__main__":
+    #run_all_tests()
+
+    # -----------------------------------------------------------------
+    # Custom problem example (uncomment to run):
+    # -----------------------------------------------------------------
+    #
+    # # 1) Define grid  (N must be a power of 2)
+    dim = 10                             # number of QTT cores
+    N = 2 ** dim                         # grid size = 1024
+    h = 1.0 / (N + 1)
+    #
+    # # 2) Build operator  A = -Laplacian + 5*Identity  (Helmholtz-like)
+    A = qtt_laplace(dim, h) + qtt_identity(dim) * 5.0
+    A = A.round(1e-14)                   # compress ranks after addition
+    #
+    # # 3) Build right-hand side  f = 1
+    f = tt_svd(np.ones(N).reshape([2] * dim), eps=1e-14)
+    #
+    # # 4) Solve
+    x = amen_solve(A, f, tol=1e-8, verb=1)
+    #
+    # # 5) Check residual
+    Ax = (A @ x).round(1e-13)
+    rel_res = (f - Ax).round(1e-13).norm() / f.norm()
+    print(f"Relative residual: {rel_res:.3e}")
+    print(f"Solution ranks:    {x.r}")
+    #
+    # # For non-QTT operators, use dense_to_ttmatrix:
+    # # A = dense_to_ttmatrix(A_dense, [2]*dim, [2]*dim, eps=1e-12)
